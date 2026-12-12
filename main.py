@@ -52,9 +52,8 @@ def colourable(adj, S, k, clique, CL, dg, D):
         # A belongs to this call. Count, for every vertex at once, how many
         # colours in use it may take: ones (>= 1), twos (>= 2), threes (>= 3).
         while True:
-            ones = twos = threes = 0
+            ones = twos = 0
             for a in A:
-                threes |= twos & a
                 twos |= ones & a
                 ones |= a
             if len(A) < k:
@@ -83,7 +82,14 @@ def colourable(adj, S, k, clique, CL, dg, D):
                 return True
         # Branch on a vertex with the fewest colours left, ties to the
         # higher degree.
-        cand = unc & ~ones or unc & ~twos or unc & ~threes or unc
+        cand = unc & ~ones or unc & ~twos
+        if not cand:
+            o = t = threes = 0
+            for a in A:
+                threes |= t & a
+                t |= o & a
+                o |= a
+            cand = unc & ~threes or unc
         bv = 0
         m = cand
         while m:
