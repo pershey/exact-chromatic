@@ -3,14 +3,17 @@
 Reads the batch from $MAKEFUN_INPUT_DIR (default /input) and writes one answer
 per graph to $MAKEFUN_OUTPUT_DIR (default /output), under the same name.
 
-Per connected part of a graph:
-  * vertices relabelled by falling degree, adjacency held as int bit sets
-    (index = bit_length, so slot 0 is unused);
-  * lower bound: a greedy clique, which is also coloured first;
+Graphs are int bit sets (bit v = vertex v). Per connected part:
+  * lower bound: a greedy clique (vertices taken by falling degree), which
+    is also coloured first, one colour each;
   * k-colourability decided bottom-up (k = lower bound, +1, ...) by a
-    DSATUR-ordered backtracking search with forward checking: vertices of
-    degree < k are peeled off first, only one unused colour is ever tried,
-    and a vertex left with no colour fails the branch at once.
+    DSATUR-style backtracking search over colour classes: for each colour,
+    the set of uncoloured vertices that may still take it. Bit-sliced counts
+    over those sets find, for all vertices at once, the ones with no colour
+    left (the branch fails) and with one colour left (coloured together, then
+    again until none is left); the search branches on a vertex with the
+    fewest colours left. Vertices of degree < k are peeled off first, and
+    only one unused colour is ever tried.
 A part that cannot need more colours than the best part so far is skipped.
 """
 import os
@@ -18,20 +21,16 @@ from _functools import reduce
 from _operator import or_
 
 LIM = [(1 << i) - 1 for i in range(34)]
-# LKS[k][used]: the colours a vertex may take when `used` are in use.
-LKS = [[LIM[min(u + 1, k)] for u in range(k + 1)] for k in range(33)]
-# THS[k][used]: av[v].bit_count() of a vertex with one choice left.
-THS = [[max(k - u, 1) for u in range(k + 1)] for k in range(33)]
 
 
-def colourable(adj, S, k, q, dg):
-    """True if the vertices of mask S (bit i-1 = vertex i) fit in k colours.
+def colourable(adj, S, k, clique, CL, dg, D):
+    """True if the vertices of mask S fit in k colours (index = bit_length).
 
-    Vertices 1..q form a clique; vertex i of it takes colour i-1, so the
-    colours a vertex u loses to the clique are just adj[u] & (bits 0..q-1).
+    A[c] is the set of uncoloured vertices that may still take colour c
+    (bits of coloured vertices may linger; every use masks with unc).
+    The clique takes colours 0..q-1, one each.
     """
-    Q = LIM[q]
-    unc = S ^ Q
+    unc = S ^ CL
     if min(dg) < k:
         # Peel vertices of degree < k: they can always be coloured last.
         while True:
@@ -48,93 +47,82 @@ def colourable(adj, S, k, q, dg):
             unc ^= drop
     if not unc:
         return True
-    # F[c]: the vertices next to a vertex of colour bit c-1 (index = bit_length).
-    F = adj[:q + 1] + [0] * (k - q)
-    LK = LKS[k]
-    TH = THS[k]
 
-    def search(av, unc, used, fr):
-        # av[v]: the colours v may still take, of k. Colours not yet in use
-        # are free for every vertex, so av[v].bit_count() ranks vertices as
-        # their number of choices does; TH[used] is that count for one choice.
-        f = fr & unc
-        if f:
-            # A vertex with one colour left goes first.
-            bb = f & -f
-            bv = bb.bit_length()
-        else:
-            # The vertex with the fewest colours left; ties to the lowest
-            # label, i.e. the highest degree.
-            t = TH[used]
-            best = 99
-            m = unc
-            while m:
-                b = m & -m
-                m ^= b
-                v = b.bit_length()
-                c = av[v].bit_count()
-                if c < best:
-                    best = c
-                    bv = v
-                    bb = b
-                    if c <= t:
-                        break
-        unc ^= bb
-        nb = adj[bv] & unc
-        choices = av[bv] & LK[used]
-        if not nb:
-            # No uncoloured neighbour: any colour will do, so do not branch.
+    def search(A, unc):
+        # A belongs to this call. Count, for every vertex at once, how many
+        # colours in use it may take: ones (>= 1), twos (>= 2), threes (>= 3).
+        while True:
+            ones = twos = threes = 0
+            for a in A:
+                threes |= twos & a
+                twos |= ones & a
+                ones |= a
+            if len(A) < k:
+                break
+            if unc & ~ones:
+                return False
+            forced = unc & ~twos
+            if not forced:
+                break
+            # Every colour is in use: colour all vertices with one colour
+            # left at once, colour by colour.
+            for i in range(k):
+                X = forced & A[i]
+                if X:
+                    N = 0
+                    m = X
+                    while m:
+                        b = m & -m
+                        m ^= b
+                        N |= adj[b.bit_length()]
+                    if N & X:
+                        return False
+                    A[i] &= ~N
+            unc ^= forced
             if not unc:
                 return True
-            cb = choices & -choices
-            return search(av, unc, used + (cb >> used), f)
-        while choices:
-            cb = choices & -choices
-            choices ^= cb
-            nu = used + (cb >> used)
-            ci = cb.bit_length()
-            old = F[ci]
-            m = nb & ~old
-            # The last choice may change av in place: no one reads it after.
-            nav = av[:] if choices else av
-            if nu == k:
-                # Every colour in use: a neighbour may be left with one
-                # colour (goes first) or none (the branch fails).
-                f2 = f
-                while m:
-                    b = m & -m
-                    m ^= b
-                    u = b.bit_length()
-                    x = nav[u] ^ cb
-                    nav[u] = x
-                    if not x & (x - 1):
-                        if not x:
-                            break
-                        f2 |= b
-                else:
-                    F[ci] = old | nb
-                    if search(nav, unc, nu, f2):
-                        return True
-                    F[ci] = old
-            else:
-                while m:
-                    b = m & -m
-                    m ^= b
-                    nav[b.bit_length()] ^= cb
-                F[ci] = old | nb
-                if search(nav, unc, nu, f):
+        # Branch on a vertex with the fewest colours left, ties to the
+        # higher degree.
+        cand = unc & ~ones or unc & ~twos or unc & ~threes or unc
+        bv = 0
+        m = cand
+        while m:
+            b = m & -m
+            m ^= b
+            v = b.bit_length()
+            if D[v] > D[bv]:
+                bv = v
+                bb = b
+        if not bv:
+            bb = cand & -cand
+            bv = bb.bit_length()
+        unc ^= bb
+        nv = adj[bv]
+        if not nv & unc:
+            # No uncoloured neighbour: colour it last, whatever it gets.
+            return not unc or search(A, unc)
+        keep = ~nv
+        for i in range(len(A)):
+            a = A[i]
+            if a & bb:
+                B = A[:]
+                B[i] = a & keep
+                if search(B, unc):
                     return True
-                F[ci] = old
+        if len(A) < k:
+            return search(A + [unc & keep], unc)
         return False
 
-    K = LIM[k]
-    return search([K ^ (a & Q) for a in adj], unc, q, 0)
+    return search([S & ~adj[c + 1] for c in clique], unc)
 
 
 def chromatic(n, adj):
     best = 1
     rest = LIM[n]
     deg = [a.bit_count() for a in adj]
+    # Lists indexed by bit_length (vertex v at v + 1), as the search reads them.
+    adj1 = [0] + adj
+    D = [0] + deg
     while rest:
         # The connected part of the lowest vertex left.
         comp = rest & -rest
@@ -177,42 +165,13 @@ def chromatic(n, adj):
             if len(cl) > len(clique):
                 clique = cl
         q = len(clique)
-        # Relabel: the clique first, then the rest by falling degree;
-        # vertex i of the part is bit i-1 (index = bit_length).
         cm = 0
         for v in clique:
             cm |= 1 << v
-        order = clique + [v for v in vs if not cm >> v & 1]
-        P = [0] * (n + 1)
-        bit = 1
-        for v in order:
-            P[v + 1] = bit
-            bit <<= 1
-        S = bit - 1
-        sa = [0]
-        half = size >> 1
-        for v in order:
-            if deg[v] > half:
-                # Dense row: walk the few non-neighbours instead.
-                m = comp & ~adj[v]
-                x = 0
-                while m:
-                    b = m & -m
-                    m ^= b
-                    x |= P[b.bit_length()]
-                sa.append(S ^ x)
-            else:
-                m = adj[v]
-                x = 0
-                while m:
-                    b = m & -m
-                    m ^= b
-                    x |= P[b.bit_length()]
-                sa.append(x)
-        dg = [deg[v] for v in order[q:]] or [99]
+        dg = [deg[v] for v in vs if not cm >> v & 1] or [99]
         # k = best first: a part that fits in best colours changes nothing.
         k = max(q, best)
-        while not colourable(sa, S, k, q, dg):
+        while not colourable(adj1, comp, k, clique, cm, dg, D):
             k += 1
         best = k
     return best
